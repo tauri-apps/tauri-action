@@ -25,7 +25,7 @@ jobs:
       - name: install pnpm
         uses: pnpm/action-setup@v6
         with:
-          version: 10.x.x
+          version: 12.x.x
       - name: git config
         run: |
           git config --global user.name "${{ github.event.pusher.name }}"

@@ -22,7 +22,7 @@ jobs:
       - name: install pnpm
         uses: pnpm/action-setup@v6
         with:
-          version: 10.x.x
+          version: 12.x.x
 
       - name: Setup Node
         uses: actions/setup-node@v6
