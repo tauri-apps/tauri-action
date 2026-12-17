@@ -128,6 +128,7 @@ async function run(): Promise<void> {
       await uploadReleaseAssets(releaseId, artifacts, retryAttempts);
 
       if (shouldUploadUpdaterJson) {
+        const preservedPlatforms = {};
         // Once we start throwing our own errors in this function we may need some custom retry logic.
         // We can't retry just the inner asset upload as that may upload an outdated latest.json file.
         await retry(
@@ -139,9 +140,12 @@ async function run(): Promise<void> {
               artifacts,
               info,
               info.unzippedSigs,
+              preservedPlatforms,
             ),
-          // since all jobs try to upload this file it tends to conflict often so we want to retry it at least once.
-          retryAttempts === 0 ? 1 : retryAttempts,
+          // Since concurrent matrix jobs conflict on this file (404 on delete /
+          // 422 on upload), give it enough default retries to converge across
+          // typical multi-platform matrices when retryAttempts is unset.
+          retryAttempts === 0 ? 3 : retryAttempts,
         );
       }
     } else {

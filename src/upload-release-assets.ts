@@ -26,14 +26,15 @@ export async function uploadAssets(
     baseUrl: githubBaseUrl,
   });
 
-  const existingAssets = (
-    await github.rest.repos.listReleaseAssets({
+  const existingAssets = await github.paginate(
+    github.rest.repos.listReleaseAssets,
+    {
       owner,
       repo,
       release_id: releaseId,
       per_page: 100,
-    })
-  ).data;
+    },
+  );
 
   // Determine content-length for header to upload asset
   const contentLength = (filePath: string) => fs.statSync(filePath).size;
