@@ -10,8 +10,7 @@ import {
   repo,
   updaterJsonPreferNsis,
 } from './inputs';
-import { uploadAssets } from './upload-release-assets';
-import { createArtifact, getAssetName, ghAssetName } from './utils';
+import { getAssetName, ghAssetName } from './utils';
 
 import type { Artifact, Info } from './types';
 
@@ -29,6 +28,51 @@ type VersionContent = {
   };
 };
 
+function parseExistingPlatforms(
+  assetData: unknown,
+  versionFilename: string,
+): Record<string, Platform> {
+  // @octokit/request parses the body based on the response Content-Type header
+  // (object for application/json, string for text/*, ArrayBuffer otherwise), so
+  // normalize all supported shapes before validating platforms.
+  let parsed: unknown;
+  if (typeof assetData === 'string') {
+    parsed = JSON.parse(assetData);
+  } else if (assetData instanceof ArrayBuffer) {
+    parsed = JSON.parse(Buffer.from(assetData).toString());
+  } else if (ArrayBuffer.isView(assetData)) {
+    parsed = JSON.parse(
+      Buffer.from(
+        assetData.buffer,
+        assetData.byteOffset,
+        assetData.byteLength,
+      ).toString(),
+    );
+  } else if (assetData && typeof assetData === 'object') {
+    parsed = assetData;
+  } else {
+    throw new Error(
+      `Invalid ${versionFilename}: unexpected response body type`,
+    );
+  }
+
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    Array.isArray(parsed) ||
+    !('platforms' in parsed)
+  ) {
+    throw new Error(`Invalid ${versionFilename}: missing platforms field`);
+  }
+
+  const { platforms } = parsed as { platforms: unknown };
+  if (!platforms || typeof platforms !== 'object' || Array.isArray(platforms)) {
+    throw new Error(`Invalid ${versionFilename}: platforms must be an object`);
+  }
+
+  return platforms as Record<string, Platform>;
+}
+
 export async function uploadVersionJSON(
   version: string,
   notes: string,
@@ -36,6 +80,7 @@ export async function uploadVersionJSON(
   artifacts: Artifact[],
   info: Info,
   unzippedSig: boolean,
+  preservedPlatforms: Record<string, Platform> = {},
 ) {
   if (process.env.GITHUB_TOKEN === undefined) {
     throw new Error('GITHUB_TOKEN is required');
@@ -54,13 +99,15 @@ export async function uploadVersionJSON(
     platforms: {},
   };
 
-  const assets = await github.rest.repos.listReleaseAssets({
+  const assets = await github.paginate(github.rest.repos.listReleaseAssets, {
     owner,
     repo,
     release_id: releaseId,
-    per_page: 50,
+    per_page: 100,
   });
-  const asset = assets.data.find((e) => e.name === versionFilename);
+  const asset = assets.find((e) => e.name === versionFilename);
+
+  let remotePlatforms: Record<string, Platform> = {};
 
   if (asset) {
     const assetData = (
@@ -76,21 +123,22 @@ export async function uploadVersionJSON(
           },
         },
       )
-    ).data as unknown as ArrayBuffer;
+    ).data as unknown;
 
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-    versionContent.platforms = JSON.parse(
-      Buffer.from(assetData).toString(),
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
-    ).platforms;
+    remotePlatforms = parseExistingPlatforms(assetData, versionFilename);
   }
+
+  versionContent.platforms = {
+    ...preservedPlatforms,
+    ...remotePlatforms,
+  };
 
   const downloadUrls: {
     name: string;
     label: string | null;
     url: string;
   }[] = [];
-  for (const data of assets.data) {
+  for (const data of assets) {
     downloadUrls.push({
       name: data.name,
       label: data.label,
@@ -293,7 +341,8 @@ export async function uploadVersionJSON(
     };
   }
 
-  writeFileSync(versionFile, JSON.stringify(versionContent, null, 2));
+  const versionContentJson = JSON.stringify(versionContent, null, 2);
+  writeFileSync(versionFile, versionContentJson);
 
   if (asset) {
     // https://docs.github.com/en/rest/releases/assets#update-a-release-asset
@@ -303,21 +352,30 @@ export async function uploadVersionJSON(
       release_id: releaseId,
       asset_id: asset.id,
     });
+    // Keep the platforms from the asset we just deleted so that if the upload
+    // below fails (e.g. network hiccup or 422 after another job slips into the
+    // delete->upload window), a subsequent outer retry will not lose them.
+    Object.assign(preservedPlatforms, remotePlatforms);
   }
 
-  const artifact = createArtifact({
-    info,
-    path: versionFile,
+  console.log(`Uploading ${versionFilename}...`);
+
+  // Upload directly instead of going through uploadAssets(): uploadAssets()
+  // re-lists and unconditionally deletes any existing asset with the same name,
+  // which would silently overwrite a latest.json uploaded concurrently by
+  // another matrix job instead of failing with 422 and triggering the outer
+  // retry() to re-download and merge it.
+  await github.rest.repos.uploadReleaseAsset({
+    headers: {
+      'content-type': 'application/zip',
+    },
     name: versionFilename,
-    arch: '',
-    bundle: '',
+    label: versionFilename,
+    data: versionContentJson,
+    owner,
+    repo,
+    release_id: releaseId,
   });
 
-  await uploadAssets(
-    releaseId,
-    [artifact],
-    // The whole step will be retried where `uploadVersionJSON` is called.
-    // Just in case it's a quick http hickup we retry it once here as well.
-    1,
-  );
+  console.log(`${versionFilename} successfully uploaded.`);
 }
